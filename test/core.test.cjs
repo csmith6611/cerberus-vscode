@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {getContext, getContexts, readThemeAttributes, highestThemeAttributes, recipeName} = require('../dist/context');
+const {getContext, getContexts, readThemeAttributes, highestThemeAttributes, resolveThemeAttributes, isThemeBoundary, recipeName} = require('../dist/context');
 const {readManifest, mergeTokens, resolveToken, conditionsFor, swatchColors, applyTheme, recipesFromConfig} = require('../dist/tokens');
 function ctx(source, options) { const i = source.indexOf('|'); return getContext(source.replace('|',''), i, options); }
 test('JSX aliases, css props and nested conditions', () => {
@@ -199,4 +199,58 @@ test('monorepo theme detection prefers the app root, then the highest match in t
   // Config in a shared package with no layout of its own: highest in the repo, ties broken by path.
   assert.deepEqual(highestThemeAttributes(files, '/repo/packages/theme'), {theme:'acheron', colorMode:'light'});
   assert.deepEqual(highestThemeAttributes([], '/repo'), {theme:undefined, colorMode:undefined});
+});
+
+test('per-document themes: nearest layout above the file, per attribute', () => {
+  const files = [
+    ['/repo/apps/admin/src/app/layout.tsx', {theme:'cerberus', colorMode:'light'}],
+    ['/repo/apps/admin/src/app/(admin)/admin/marketplace/layout.tsx', {theme:'acheron', colorMode:'dark'}],
+    ['/repo/apps/admin/src/app/(admin)/admin/reports/layout.tsx', {theme:'elysium'}],
+    ['/repo/apps/admin/src/app/(admin)/admin/reports/Preview.tsx', {colorMode:'dark'}],
+  ];
+  const root = '/repo/apps/admin';
+  const resolve = (path, ...rest) => resolveThemeAttributes(path, files, root, ...rest);
+  assert.deepEqual(resolve('/repo/apps/admin/src/app/(admin)/admin/marketplace/items/[id]/page.tsx'),
+    {theme:'acheron', themeFrom:files[1][0], colorMode:'dark', colorModeFrom:files[1][0]});
+  // The layout itself, and a sibling route: the root layout applies.
+  assert.equal(resolve(files[1][0]).theme, 'acheron');
+  assert.equal(resolve('/repo/apps/admin/src/app/(admin)/admin/billing/page.tsx').theme, 'cerberus');
+  // Theme from the nearest layout, colour mode from a higher one; a non-layout file (Preview.tsx) doesn't cover its siblings.
+  assert.deepEqual(resolve('/repo/apps/admin/src/app/(admin)/admin/reports/page.tsx'),
+    {theme:'elysium', themeFrom:files[2][0], colorMode:'light', colorModeFrom:files[0][0]});
+  // Outside any layout's tree (shared components): the app-wide fallback.
+  assert.deepEqual(resolve('/repo/apps/admin/src/components/Card.tsx'),
+    {theme:'cerberus', themeFrom:files[0][0], colorMode:'light', colorModeFrom:files[0][0]});
+  // A similarly named sibling directory is not inside the marketplace tree.
+  assert.equal(resolve('/repo/apps/admin/src/app/(admin)/admin/marketplace-old/page.tsx').theme, 'cerberus');
+  assert.deepEqual(resolveThemeAttributes('/repo/x.tsx', [], '/repo'), {});
+});
+
+test('per-document themes: cerberus.themes overrides, then cerberus.theme, then detection', () => {
+  const files = [['/repo/apps/admin/src/app/layout.tsx', {theme:'cerberus', colorMode:'light'}]];
+  const overrides = [
+    {prefix:'/repo/apps/admin/src/app/(admin)/admin/marketplace', label:'cerberus.themes "marketplace"', theme:'acheron', mode:'dark'},
+    {prefix:'/repo/apps/admin/src/app/(admin)/admin/marketplace/legacy', label:'cerberus.themes "legacy"', mode:'light'},
+    {prefix:'/repo/apps/admin/src/app/page.tsx', label:'cerberus.themes "page"', theme:'elysium'},
+  ];
+  const resolve = (path, setting) => resolveThemeAttributes(path, files, '/repo/apps/admin', overrides, setting);
+  assert.deepEqual(resolve('/repo/apps/admin/src/app/(admin)/admin/marketplace/page.tsx'),
+    {theme:'acheron', themeFrom:'cerberus.themes "marketplace"', colorMode:'dark', colorModeFrom:'cerberus.themes "marketplace"'});
+  // Longest key wins per attribute; the rest falls through to the shorter key.
+  assert.deepEqual(resolve('/repo/apps/admin/src/app/(admin)/admin/marketplace/legacy/page.tsx'),
+    {theme:'acheron', themeFrom:'cerberus.themes "marketplace"', colorMode:'light', colorModeFrom:'cerberus.themes "legacy"'});
+  // A file key matches that file only.
+  assert.equal(resolve('/repo/apps/admin/src/app/page.tsx').theme, 'elysium');
+  assert.equal(resolve('/repo/apps/admin/src/app/page.tsx.bak').theme, 'cerberus');
+  // cerberus.theme beats detection but not cerberus.themes; colour mode still comes from detection.
+  assert.deepEqual(resolve('/repo/apps/admin/src/app/other/page.tsx', 'oceanus'),
+    {theme:'oceanus', themeFrom:'cerberus.theme', colorMode:'light', colorModeFrom:files[0][0]});
+  assert.equal(resolve('/repo/apps/admin/src/app/(admin)/admin/marketplace/page.tsx', 'oceanus').theme, 'acheron');
+});
+
+test('theme boundary files', () => {
+  for (const path of ['/a/app/layout.tsx', '/a/app/template.jsx', '/a/pages/_document.tsx', '/a/pages/_app.tsx', '/a/src/App.tsx', '/a/app/root.tsx', '/a/routes/+layout.svelte', '/a/index.html', '/a/src/main.tsx', '/a/src/_layout.tsx'])
+    assert.ok(isThemeBoundary(path), path);
+  for (const path of ['/a/src/components/Preview.tsx', '/a/src/layouts/Shell.tsx', '/a/src/mylayout.tsx', '/a/layout/page.tsx'])
+    assert.ok(!isThemeBoundary(path), path);
 });

@@ -123,9 +123,49 @@ export function readThemeAttributes(text: string): ThemeAttributes {
  * first, then anywhere, since a monorepo's Panda config and root layout often live in different packages.
  */
 export function highestThemeAttributes(files: [string, ThemeAttributes][], root: string): ThemeAttributes {
+  const pool = highestPool(files, root);
+  return {theme: pool.find(([, a]) => a.theme)?.[1].theme, colorMode: pool.find(([, a]) => a.colorMode)?.[1].colorMode};
+}
+function highestPool(files: [string, ThemeAttributes][], root: string) {
   const prefix = root.replace(/\/$/, '') + '/';
   const local = files.filter(([path]) => path.startsWith(prefix));
   const depth = (path: string) => path.split('/').length;
-  const pool = (local.length ? local : files).slice().sort(([a], [b]) => depth(a) - depth(b) || a.localeCompare(b));
-  return {theme: pool.find(([, a]) => a.theme)?.[1].theme, colorMode: pool.find(([, a]) => a.colorMode)?.[1].colorMode};
+  return (local.length ? local : files).slice().sort(([a], [b]) => depth(a) - depth(b) || a.localeCompare(b));
+}
+/**
+ * Files whose attributes cover their whole directory tree: route layouts and app entry points
+ * (Next.js layout/template/_document/_app, Remix root, SvelteKit +layout, index/main/App entries).
+ * Attributes in other files (e.g. a preview component) only count towards the app-wide fallback.
+ */
+const boundaryFile = /(?:^|\/)(?:[_+]?layout|template|_document|_app|app|root|index|main)\.[^/]+$/i;
+export function isThemeBoundary(path: string): boolean { return boundaryFile.test(path); }
+/** A `cerberus.themes` entry: applies to `prefix` (an absolute directory or file path) and everything below it. */
+export interface ThemeOverride { prefix: string; label: string; theme?: string; mode?: string }
+/** Resolved theme and colour mode, with where each came from (a file path, `cerberus.themes "…"` or `cerberus.theme`). */
+export interface ResolvedTheme extends ThemeAttributes { themeFrom?: string; colorModeFrom?: string }
+function under(path: string, prefix: string) {
+  const p = prefix.replace(/\/+$/, '');
+  return path === p || path.startsWith(p + '/');
+}
+/**
+ * Theme and colour mode for the document at `path`, each resolved independently, first match wins:
+ * 1. the most specific `overrides` entry containing the document;
+ * 2. `themeSetting` (theme only);
+ * 3. the nearest layout/entry file (see isThemeBoundary) in the document's directory or an ancestor;
+ * 4. the app-wide fallback for the token index at `root` (highestThemeAttributes).
+ */
+export function resolveThemeAttributes(path: string, files: [string, ThemeAttributes][], root: string, overrides: ThemeOverride[] = [], themeSetting?: string): ResolvedTheme {
+  const result: ResolvedTheme = {};
+  const set = (theme: string | undefined, colorMode: string | undefined, from: string) => {
+    if (theme && !result.theme) { result.theme = theme; result.themeFrom = from; }
+    if (colorMode && !result.colorMode) { result.colorMode = colorMode; result.colorModeFrom = from; }
+  };
+  for (const o of overrides.filter(o => under(path, o.prefix)).sort((a, b) => b.prefix.length - a.prefix.length)) set(o.theme, o.mode, o.label);
+  if (themeSetting) set(themeSetting, undefined, 'cerberus.theme');
+  const dirOf = (p: string) => p.slice(0, p.lastIndexOf('/'));
+  const boundaries = files.filter(([file]) => isThemeBoundary(file) && under(dirOf(path), dirOf(file)))
+    .sort(([a], [b]) => dirOf(b).length - dirOf(a).length || a.localeCompare(b));
+  for (const [file, attributes] of boundaries) set(attributes.theme, attributes.colorMode, file);
+  for (const [file, attributes] of highestPool(files, root)) set(attributes.theme, attributes.colorMode, file);
+  return result;
 }

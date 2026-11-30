@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Manifest, Recipe, Token, applyTheme, conditionsFor, readManifest, resolveToken, shortName, swatchColors, SwatchMode } from './tokens';
-import { getContext, getContexts, highestThemeAttributes, readThemeAttributes, StyleContext, ThemeAttributes } from './context';
+import { getContext, getContexts, readThemeAttributes, resolveThemeAttributes, StyleContext, ThemeAttributes, ThemeOverride } from './context';
 
 const decoder = new TextDecoder();
 const configGlob = '**/panda.config.{ts,mts,cts,js,mjs,cjs}';
@@ -14,9 +14,21 @@ const excluded = '**/{node_modules,.git,dist}/**';
 const sourceGlob = '**/*.{tsx,jsx,ts,js,mjs,html,astro,vue,svelte}';
 const sourcePath = /\.(tsx|jsx|ts|js|mjs|html|astro|vue|svelte)$/;
 const scanExcluded = '**/{node_modules,.git,dist,build,out,.next,.turbo,coverage,styled-system,storybook-static}/**';
-/** A loaded token index, with the theme variant already applied to `manifest.tokens`. */
-interface Index { manifest: Manifest; theme?: string; colorMode?: string }
-const indexes = new Map<string, Index>();
+/** A token index as seen from one document: its theme variant already applied to `manifest.tokens`. */
+interface Index { manifest: Manifest; theme?: string; colorMode?: string; themeFrom?: string; colorModeFrom?: string }
+/** Loaded (unthemed) token indexes, keyed by manifest or config URI. */
+const bases = new Map<string, Manifest>();
+/** Every workspace file with a static data-panda-theme or data-color-mode, by URI; undefined until the first scan finishes. */
+let themeAttributes: Map<string, ThemeAttributes> | undefined;
+/** Themed copies of each base manifest, by theme name, so documents on the same theme share one manifest (and its lookups). */
+const themedCache = new WeakMap<Manifest, Map<string, Manifest>>();
+function themed(manifest: Manifest, theme: string): Manifest {
+  let byTheme = themedCache.get(manifest);
+  if (!byTheme) themedCache.set(manifest, byTheme = new Map());
+  let result = byTheme.get(theme);
+  if (!result) byTheme.set(theme, result = {...manifest, tokens: applyTheme(manifest, theme)});
+  return result;
+}
 function config(uri: vscode.Uri) { return vscode.workspace.getConfiguration('cerberus', uri); }
 function options(uri: vscode.Uri) {
   return {importRoots: config(uri).get<string[]>('importRoots', []), components: config(uri).get<string[]>('components', []), recipes: indexFor(uri)?.manifest.recipes};
@@ -26,10 +38,31 @@ function inside(child: vscode.Uri, parent: vscode.Uri) {
 }
 function indexFor(uri: vscode.Uri): Index | undefined {
   // Closest index wins, allowing multiple applications in a monorepo.
-  const matches = [...indexes].map(([path, index]) => ({uri: vscode.Uri.parse(path), index}))
-    .filter(item => inside(uri, vscode.Uri.joinPath(item.uri, '..')))
-    .sort((a, b) => b.uri.path.length - a.uri.path.length);
-  return matches[0]?.index;
+  const match = [...bases].map(([path, manifest]) => ({root: vscode.Uri.joinPath(vscode.Uri.parse(path), '..'), manifest}))
+    .filter(item => inside(uri, item.root))
+    .sort((a, b) => b.root.path.length - a.root.path.length)[0];
+  if (!match) return;
+  const resolved = themeFor(uri, match.root);
+  // A theme name without a matching variant (e.g. the default "cerberus") uses the base tokens.
+  const variant = resolved.theme && Object.hasOwn(match.manifest.themes ?? {}, resolved.theme) ? resolved.theme : undefined;
+  return {...resolved, theme: variant, themeFrom: variant && resolved.themeFrom, manifest: variant ? themed(match.manifest, variant) : match.manifest};
+}
+/** cerberus.themes entries for `uri`'s workspace folder: keys are paths relative to that folder (a trailing `/**` is ignored). */
+function themeOverrides(uri: vscode.Uri): ThemeOverride[] {
+  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  if (!folder) return [];
+  const entries = Object.entries(config(uri).get<Record<string, {theme?: unknown; mode?: unknown}>>('themes', {}) ?? {});
+  return entries.flatMap(([key, value]) => {
+    const relative = key.trim().replace(/\\/g, '/').replace(/(\/\*\*?)+$/, '').replace(/^\.?\/+|\/+$/g, '');
+    if (!value || typeof value !== 'object') return [];
+    const text = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    return [{prefix: relative ? vscode.Uri.joinPath(folder.uri, relative).path : folder.uri.path, label: `cerberus.themes "${key}"`, theme: text(value.theme), mode: text(value.mode)}];
+  });
+}
+/** Theme and colour mode for one document (see resolveThemeAttributes for the order). */
+function themeFor(uri: vscode.Uri, root: vscode.Uri) {
+  const files = [...themeAttributes ?? []].map(([key, attributes]) => [vscode.Uri.parse(key).path, attributes] as [string, ThemeAttributes]);
+  return resolveThemeAttributes(uri.path, files, root.path, themeOverrides(uri), config(uri).get<string>('theme', '') || undefined);
 }
 /** Every workspace file with a static data-panda-theme or data-color-mode, by URI. */
 async function scanThemeFiles(): Promise<Map<string, ThemeAttributes>> {
@@ -44,11 +77,6 @@ async function scanThemeFiles(): Promise<Map<string, ThemeAttributes>> {
     } catch { /* unreadable files are skipped */ }
   }));
   return found;
-}
-/** The cerberus.theme setting, else the highest static attributes found for this app root. */
-function pickTheme(files: Map<string, ThemeAttributes>, root: vscode.Uri): ThemeAttributes {
-  const found = highestThemeAttributes([...files].map(([key, attributes]) => [vscode.Uri.parse(key).path, attributes]), root.path);
-  return {theme: config(root).get<string>('theme', '') || found.theme, colorMode: found.colorMode};
 }
 /** 'auto' follows the app's data-color-mode; 'system' or no attribute shows both. */
 function swatchMode(uri: vscode.Uri, index: Index): SwatchMode {
@@ -69,17 +97,23 @@ function lookup(manifest: Manifest) {
   if (!byName) lookups.set(manifest, byName = new Map(manifest.tokens.map(t => [t.name, t])));
   return byName;
 }
-function swatch(range: vscode.Range, colors: string[]): vscode.DecorationOptions {
+function swatch(range: vscode.Range, colors: string[], position: 'before' | 'after'): vscode.DecorationOptions {
   // A zero-size box whose borders form the square; two colours split it diagonally (base / other mode).
   const [base, other = base] = colors;
-  return {range, renderOptions: {after: {contentText: '', width: '0', height: '0', border: '0.5em solid', borderColor: `${base} ${other} ${other} ${base}`, margin: '0.1em 0.2em 0 0.2em'}}};
+  return {range, renderOptions: {[position]: {contentText: '', width: '0', height: '0', border: '0.5em solid', borderColor: `${base} ${other} ${other} ${base}`, margin: '0.1em 0.2em 0 0.2em'}}};
 }
 function display(value: unknown): string { return typeof value === 'string' ? value : JSON.stringify(value) ?? 'undefined'; }
-function hover(token: Token, {manifest, theme}: Index): vscode.MarkdownString {
+/** " (from apps/web/app/layout.tsx)" for a file, " (from cerberus.themes …)" for a setting. */
+function source(from: string | undefined): string {
+  if (!from) return '';
+  return ` (from ${from.startsWith('cerberus.') ? from : vscode.workspace.asRelativePath(vscode.Uri.file(from))})`;
+}
+function hover(token: Token, {manifest, theme, colorMode, themeFrom, colorModeFrom}: Index): vscode.MarkdownString {
   const md = new vscode.MarkdownString();
   md.appendCodeblock(token.name, 'text');
   if (token.cssVar) md.appendCodeblock(`var(${token.cssVar})`, 'css');
-  if (theme) md.appendText(`Theme: ${theme}\n\n`);
+  if (theme) md.appendText(`Theme: ${theme}${source(themeFrom)}\n\n`);
+  if (colorMode) md.appendText(`Colour mode: ${colorMode}${source(colorModeFrom)}\n\n`);
   if (token.source) md.appendText(`Defined in ${token.source}\n\n`);
   if (token.deprecated) md.appendText(`Deprecated${typeof token.deprecated === 'string' ? ': ' + token.deprecated : ''}\n\n`);
   if (token.description) md.appendText(token.description + '\n\n');
@@ -150,10 +184,12 @@ export async function activate(extension: vscode.ExtensionContext) {
   }
   // Scanned once, then kept current on save; Refresh Tokens and workspace folder changes rescan.
   let themeFiles: Promise<Map<string, ThemeAttributes>> | undefined;
+  // The previous map stays in use until the rescan finishes, so documents keep their themes meanwhile.
+  function rescanThemeFiles() { themeFiles = undefined; }
   let generation = 0;
   async function refresh(regenerate = false) {
     const current = ++generation;
-    if (regenerate) { forget(); themeFiles = undefined; }
+    if (regenerate) { forget(); rescanThemeFiles(); }
     const next = new Map<string, Manifest>();
     const errors: string[] = [];
     const manifestDirs = new Set<string>();
@@ -181,19 +217,19 @@ export async function activate(extension: vscode.ExtensionContext) {
     (await Promise.allSettled(configs.map(generatedTokens))).forEach((result, i) => {
       if (result.status === 'fulfilled') next.set(configs[i].toString(), result.value);
     });
-    const themed = new Map<string, Index>();
     const files = next.size ? await (themeFiles ??= scanThemeFiles()).catch(() => new Map<string, ThemeAttributes>()) : new Map<string, ThemeAttributes>();
+    if (current !== generation) return;
+    themeAttributes = files;
+    bases.clear(); next.forEach((value, key) => bases.set(key, value));
     for (const [key, manifest] of next) {
       const root = vscode.Uri.joinPath(vscode.Uri.parse(key), '..');
-      let {theme, colorMode} = pickTheme(files, root);
-      // A theme name without a matching variant (e.g. the default "cerberus") uses the base tokens.
-      if (theme && !Object.hasOwn(manifest.themes ?? {}, theme)) theme = undefined;
-      themed.set(key, {manifest: {...manifest, tokens: applyTheme(manifest, theme)}, theme, colorMode});
-      output.appendLine(`${root.fsPath}: ${manifest.tokens.length} tokens, theme ${theme ?? 'base'}${colorMode ? `, color mode ${colorMode}` : ''}${manifest.themes ? ` (variants: ${Object.keys(manifest.themes).join(', ')})` : ''}`);
+      output.appendLine(`${root.fsPath}: ${manifest.tokens.length} tokens${manifest.themes ? ` (variants: ${Object.keys(manifest.themes).join(', ')})` : ''}`);
     }
-    if (current !== generation) return;
-    indexes.clear(); themed.forEach((value, key) => indexes.set(key, value));
-    output.appendLine(`Loaded ${indexes.size} token index(es).`);
+    // Themes are resolved per document; list where they are set so detection can be checked.
+    for (const [key, attributes] of files) {
+      output.appendLine(`Theme attributes in ${vscode.workspace.asRelativePath(vscode.Uri.parse(key))}: ${[attributes.theme && `theme ${attributes.theme}`, attributes.colorMode && `color mode ${attributes.colorMode}`].filter(Boolean).join(', ')}`);
+    }
+    output.appendLine(`Loaded ${bases.size} token index(es).`);
     errors.forEach(e => output.appendLine(e));
     if (errors.length) void vscode.window.showWarningMessage('Some Cerberus tokens could not be loaded. See the Cerberus Tokens output channel.');
     decorateVisible();
@@ -220,11 +256,12 @@ export async function activate(extension: vscode.ExtensionContext) {
       const files = await themeFiles, key = document.uri.toString(), before = files.get(key);
       const attributes = readThemeAttributes(document.getText());
       if (attributes.theme || attributes.colorMode) files.set(key, attributes); else files.delete(key);
-      if (before?.theme !== attributes.theme || before?.colorMode !== attributes.colorMode) scheduleRefresh();
+      // Themes resolve per document from this map, so a redraw is enough; no regeneration.
+      if (before?.theme !== attributes.theme || before?.colorMode !== attributes.colorMode) decorateVisible();
     }),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => { themeFiles = undefined; watchManifests(); scheduleRefresh(); }), vscode.workspace.onDidChangeConfiguration(e => {
+    vscode.workspace.onDidChangeWorkspaceFolders(() => { rescanThemeFiles(); watchManifests(); scheduleRefresh(); }), vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('cerberus.manifestGlob')) watchManifests();
-      if (['manifestGlob', 'autoGenerate', 'theme'].some(key => e.affectsConfiguration(`cerberus.${key}`))) scheduleRefresh();
+      if (['manifestGlob', 'autoGenerate'].some(key => e.affectsConfiguration(`cerberus.${key}`))) scheduleRefresh();
       else if (e.affectsConfiguration('cerberus')) decorateVisible();
     }),
     {dispose: () => clearTimeout(timer)}, vscode.commands.registerCommand('cerberus.refreshTokens', () => refresh(true)));
@@ -239,6 +276,7 @@ export async function activate(extension: vscode.ExtensionContext) {
     const severity = severities[config(document.uri).get<string>('deprecations', 'warning')];
     if (index && manifest && vscode.languages.match(selector, document) && (swatches || severity !== undefined)) {
       const mode = swatchMode(document.uri, index);
+      const position = config(document.uri).get<string>('swatchPosition', 'before') === 'after' ? 'after' : 'before';
       const text = document.getText();
       for (const ctx of getContexts(text, options(document.uri))) {
         const token = tokenAt(manifest, ctx);
@@ -251,7 +289,7 @@ export async function activate(extension: vscode.ExtensionContext) {
           diagnostics.push(diagnostic);
         }
         const colors = swatches ? swatchColors(token, manifest.tokens, mode) : [];
-        if (colors.length) decorations.push(swatch(new vscode.Range(document.positionAt(ctx.start - 1), document.positionAt(Math.min(ctx.end + 1, text.length))), colors));
+        if (colors.length) decorations.push(swatch(new vscode.Range(document.positionAt(ctx.start - 1), document.positionAt(Math.min(ctx.end + 1, text.length))), colors, position));
       }
     }
     editor.setDecorations(swatchType, decorations);

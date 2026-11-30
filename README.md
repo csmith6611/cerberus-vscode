@@ -22,7 +22,7 @@ It runs locally: no telemetry, no network service. This is a development MVP, no
 
 **Colour swatches**
 
-- A swatch after each colour token, like VS Code's CSS colour decorators.
+- A swatch before each colour token, like VS Code's CSS colour decorators (or after it, with `cerberus.swatchPosition`).
 - Tokens with different light and dark values show a split swatch. See [Colour swatches](#colour-swatches).
 
 **Deprecations**
@@ -34,7 +34,7 @@ It runs locally: no telemetry, no network service. This is a development MVP, no
 - In trusted workspaces, tokens load automatically from `panda.config.*` and stay in memory. No JSON required.
 - Works with several apps in a monorepo. Each file uses the nearest token index above it.
 - Exported JSON indexes refresh automatically. **Cerberus: Refresh Tokens** reloads everything.
-- Brand themes (e.g. Elysium) are detected from `data-panda-theme`. See [Brand themes](#brand-themes).
+- Brand themes (e.g. Elysium) and colour modes are detected per file from `data-panda-theme` / `data-color-mode` on the nearest layout, so different portals in one app can use different themes. Paths can also be mapped by hand. See [Brand themes](#brand-themes).
 
 ### Colour swatches
 
@@ -42,19 +42,49 @@ The top-left half of a split swatch is light, the bottom-right dark. A title-bar
 
 | Mode | Shows |
 | --- | --- |
-| `auto` (default) | Follows the app's `data-color-mode`. With `system` or no value, both. |
+| `auto` (default) | Follows the file's colour mode (see [Brand themes](#brand-themes)). With `system` or no value, both. |
 | `both` | Light and dark |
 | `light` / `dark` | One side only |
 
-Light and dark use a condition whose name contains `light` or `dark` (e.g. `_dark`, `_lightMode`), otherwise `base`. Turn swatches off with `cerberus.colorSwatches`.
+Light and dark use a condition whose name contains `light` or `dark` (e.g. `_dark`, `_lightMode`), otherwise `base`. Swatches sit before the token by default; set `cerberus.swatchPosition` to `after` to move them. Turn swatches off with `cerberus.colorSwatches`.
 
 ### Brand themes
 
-A static `data-panda-theme="elysium"` anywhere in the repo selects that Panda `config.themes` variant. Hovers, completions and swatches then show the brand's values (e.g. `action.text.100` → Elysium's `brand.40`). `data-color-mode` is found the same way.
+A static `data-panda-theme="elysium"` selects that Panda `config.themes` variant. Hovers, completions and swatches then show the brand's values (e.g. `action.text.100` → Elysium's `brand.40`). `data-color-mode` sets the colour mode for `auto` swatches the same way.
+
+Each file gets its own theme and colour mode, so an app whose portals set different themes in nested layouts shows the right one in each. For a file, each of the two is resolved separately, first match wins:
+
+1. **`cerberus.themes`**: the longest path key containing the file.
+2. **`cerberus.theme`**: one theme for everything in its scope (theme only).
+3. **Nearest layout**: a layout or entry file in the file's folder or a folder above it that sets the attribute. These files count: `layout`, `_layout`, `+layout`, `template`, `_document`, `_app`, `app`/`App`, `root`, `index`, `main` (any extension). A Next.js `app/(admin)/admin/marketplace/layout.tsx` therefore covers every file under `marketplace/`.
+4. **App-wide fallback**: for files outside any layout's folder (e.g. `src/components`), the attribute nearest the app's root (the folder with its `panda.config` or `cerberus.tokens.json`), else nearest the workspace root.
+
+Hovers show the result and where it came from, e.g. `Theme: acheron (from apps/admin/src/app/(admin)/admin/marketplace/layout.tsx)`. The **Cerberus Tokens** output channel lists every file where the attributes were found.
 
 - **Search:** source files, excluding `node_modules`, build output and `styled-system`. It runs once, updates on save, and reruns on **Refresh Tokens**.
-- **Several matches:** a match inside the app's root wins, then the one nearest the workspace root (ties by path).
-- **Override:** set `cerberus.theme`.
+- **Static values only:** `data-panda-theme="acheron"` and `data-panda-theme={'acheron'}` are read; `data-panda-theme={theme}` is not. Only the first value in each file counts.
+- **Unknown names:** a theme that isn't a `config.themes` variant (e.g. the default `cerberus`) uses the base tokens.
+
+#### Mapping paths to themes
+
+When detection can't see the theme (it's set at runtime from a cookie, context or `ThemeProvider`), or you want to preview a different one, map paths in `.vscode/settings.json`:
+
+```json
+{
+  "cerberus.themes": {
+    "apps/admin/src/app/(admin)/admin/marketplace": { "theme": "acheron", "mode": "dark" },
+    "apps/admin/src/app/(admin)/admin/reports": { "theme": "elysium" },
+    "apps/admin/src/components/legacy": { "mode": "light" }
+  }
+}
+```
+
+- **Keys** are folders or single files, relative to the workspace folder (in a multi-root workspace, the folder containing the file). A key covers everything below it; a trailing `/**` is allowed and ignored. Write paths as they are: parentheses and brackets (`(admin)`, `[id]`) need no escaping.
+- **Values** take `theme` (a `config.themes` name) and/or `mode` (`light`, `dark` or `system`). A missing field falls through to the next rule, so `{ "mode": "light" }` keeps the detected theme.
+- **Nesting:** the longest matching key wins, per field.
+- `cerberus.theme` still sets one theme for a whole scope, but `cerberus.themes` takes precedence over it.
+
+Theme changes (saving a layout, editing either setting) apply immediately, with no token regeneration.
 
 ### Recipe variants
 
@@ -119,6 +149,7 @@ For custom generated import paths or local wrapper components:
   "cerberus.manifestGlob": "**/cerberus.tokens.json",
   "cerberus.autoGenerate": true,
   "cerberus.theme": "elysium",
+  "cerberus.themes": { "apps/admin/src/app/(admin)/admin/marketplace": { "theme": "acheron", "mode": "dark" } },
   "cerberus.swatchMode": "auto"
 }
 ```
@@ -160,7 +191,7 @@ The Release workflow checks that the tag matches `package.json`, runs the tests,
 - Cerberus source inspected at commit `2aab4d50f6c6077a7fbafbcc84545a69ff4872c6`. This implementation is independent of that repository and is not an official Omni Federal or Cerberus release.
 - Automated tests cover parsing, replacement ranges, nested styles, aliases, deprecation metadata, manifest validation, circular references and export. Interactive VS Code host behavior still needs the manual check below.
 - Design-system spec (schemaVersion 1): values are taken as Panda resolved them. A themed value that is an alias of one token is kept as that reference, so it follows the theme's own primitives as the CSS variable does at runtime (the spec's flat themed values are resolved against base primitives). Derived and composite values stay literal. Recipes, patterns and the spec's other sections are not used yet.
-- The default theme and each named `config.themes` variant are exported. Theme detection reads static attribute values only (`data-panda-theme="elysium"`); a value computed at runtime (e.g. from `useTheme`) is not followed, so set `cerberus.theme` instead. One theme applies per token index; in a monorepo with one root config and several apps on different themes, the highest wins, so set `cerberus.theme` per folder if needed.
+- The default theme and each named `config.themes` variant are exported. Theme detection reads static attribute values only (`data-panda-theme="elysium"`); a value computed at runtime (e.g. from `useTheme`) is not followed, so map those paths with `cerberus.themes`. Only layout and entry files (see [Brand themes](#brand-themes)) cover their folders; an attribute on a wrapper inside an ordinary component only counts towards the app-wide fallback.
 - Deprecation diagnostics cover open, visible editors, not the whole workspace. Recipe components are matched by name only; a recipe named differently from its component (e.g. `switchRecipe`) is not offered. Derived tokens (e.g. negative spacing) have no CSS variable of their own. CSS variables need a regenerated index (v2 spec or v1 config); older exported JSON files have none.
 - `colorPalette.*` dynamic alias resolution, source navigation, migration actions and component scaffolding are future work.
 - Recognizes imported helpers and imported components syntactically. It does not perform full TypeScript symbol resolution: re-exports, helper aliases beyond imports, local shadowing and custom utilities need additional support. Register local component wrappers with `cerberus.components`.
@@ -179,11 +210,12 @@ The Release workflow checks that the tag matches `package.json`, runs the tests,
 6. Run Insert Token inside a string: only its contents should change, preserving quotes.
 7. Move the cursor while the picker is open: insertion should be cancelled.
 8. Edit the sample JSON value, save, and hover again: expect the updated value.
-9. Open `examples/layout.tsx` (`data-panda-theme="elysium"`, `data-color-mode="dark"`): swatches in `example.tsx` show Elysium's dark purple, hovers say `Theme: elysium`. Change it to `data-color-mode="light"`, save: swatches turn light. Remove `data-panda-theme`: base values return.
-10. Open an app with a `panda.config.ts` and no JSON index, trust the workspace: expect tokens and swatches to appear after the status bar shows generation.
-11. In an app on Panda v2, hover a semantic token: expect `var(--…)` and `Defined in …`. Run **Copy CSS Variable** inside it and paste. Type `<Button palette="` and expect the palette values. Use a deprecated token (e.g. `page.bg.initial` in Cerberus): expect a struck-through warning.
-12. Confirm no suggestions appear in `unrelated` or the native `<div title>` example.
-13. Repeat with your application's exported manifest and its own Panda version.
+9. Open `examples/layout.tsx` (`data-panda-theme="elysium"`, `data-color-mode="dark"`): swatches in `example.tsx` show Elysium's dark purple, hovers say `Theme: elysium (from layout.tsx)`. Change it to `data-color-mode="light"`, save: swatches turn light. Remove `data-panda-theme`: base values return.
+10. In `.vscode/settings.json` of the `examples` folder, add `"cerberus.themes": {"example.tsx": {"mode": "light"}}`: swatches in `example.tsx` turn light without a reload, and its hovers say `Colour mode: light (from cerberus.themes "example.tsx")`. Remove it: they follow `layout.tsx` again.
+11. Open an app with a `panda.config.ts` and no JSON index, trust the workspace: expect tokens and swatches to appear after the status bar shows generation.
+12. In an app on Panda v2, hover a semantic token: expect `var(--…)` and `Defined in …`. Run **Copy CSS Variable** inside it and paste. Type `<Button palette="` and expect the palette values. Use a deprecated token (e.g. `page.bg.initial` in Cerberus): expect a struck-through warning.
+13. Confirm no suggestions appear in `unrelated` or the native `<div title>` example.
+14. Repeat with your application's exported manifest and its own Panda version.
 
 ## License
 

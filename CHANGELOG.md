@@ -35,3 +35,11 @@ Publisher set up for the Visual Studio Marketplace (`ConnorSmith`). Dependencies
 # 0.5.6
 
 Faster completions: hover details are built only for the focused item, and alias resolution uses a name index. Only files matching `cerberus.manifestGlob` trigger a reload, not every JSON write. Multiple `panda.config` files generate concurrently, and their processes are stopped when a config is saved, on **Refresh Tokens** and on shutdown. Generation errors are always reported. Manifests with unsafe token or CSS variable names are rejected, and very deep or branching alias chains resolve as unresolved instead of hanging. Release builds run with a read-only token; actions are pinned to commit SHAs.
+
+# 0.6.0
+
+Per-file brand themes and colour modes. Each file now uses the `data-panda-theme` / `data-color-mode` of its nearest layout (`layout`, `template`, `_document`, `_app`, `App`, `root`, `index`, `main`) in its folder or above, so portals in one app that set different themes in nested layouts each preview their own; files outside any layout's folder keep the previous app-wide detection. Hovers show the theme and colour mode with where each came from, and the output channel lists every file where they were found. Theme changes no longer regenerate tokens.
+
+New `cerberus.themes` setting maps folders or files (relative to the workspace folder) to a `theme` and/or `mode`, for themes set at runtime or that detection gets wrong; the longest matching path wins and takes precedence over `cerberus.theme`.
+
+Colour swatches now sit before the token string by default, like VS Code's CSS colour decorators. New `cerberus.swatchPosition` setting (`before` or `after`) moves them back after the token.

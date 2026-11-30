@@ -1,6 +1,6 @@
 {
   "name": "cerberus-tokens",
-  "version": "0.5.6",
+  "version": "0.6.0",
   "description": "Project-aware design token completion, hovers and insertion for Cerberus and Panda CSS.",
   "main": "./dist/extension.js",
   "scripts": {
@@ -112,7 +112,21 @@
           "type": "boolean",
           "default": true,
           "scope": "resource",
-          "description": "Show a colour swatch after colour token strings. Tokens with a different value in another condition (e.g. _dark) show a diagonally split swatch."
+          "description": "Show a colour swatch beside colour token strings. Tokens with a different value in another condition (e.g. _dark) show a diagonally split swatch."
+        },
+        "cerberus.swatchPosition": {
+          "type": "string",
+          "enum": [
+            "before",
+            "after"
+          ],
+          "enumDescriptions": [
+            "Before the colour token string, like VS Code's CSS colour decorators.",
+            "After the colour token string."
+          ],
+          "default": "before",
+          "scope": "resource",
+          "description": "Where colour swatches appear relative to the token string."
         },
         "cerberus.autoGenerate": {
           "type": "boolean",
@@ -154,7 +168,32 @@
           "type": "string",
           "default": "",
           "scope": "resource",
-          "description": "Panda theme variant to preview (e.g. elysium). Empty: detected from data-panda-theme in the app's root layout/_document/index files."
+          "markdownDescription": "Panda theme variant to preview (e.g. `elysium`) for every file in this scope. Overrides detection, but not `#cerberus.themes#`. Empty: each file uses the `data-panda-theme` of its nearest layout (`layout`, `template`, `_document`, `_app`, `root`, `index`, `main`, `App`) in its folder or above, else the app's highest one. See the README's *Brand themes* section."
+        },
+        "cerberus.themes": {
+          "type": "object",
+          "default": {},
+          "scope": "resource",
+          "markdownDescription": "Theme and colour mode by path, for files detection gets wrong (e.g. themes set at runtime). Keys are folders or files relative to the workspace folder; each applies to everything below it, and the longest matching key wins. Example: `{\"apps/admin/src/app/(admin)/admin/marketplace\": {\"theme\": \"acheron\", \"mode\": \"dark\"}}`. Takes precedence over `#cerberus.theme#` and detected attributes.",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "theme": {
+                "type": "string",
+                "description": "Panda theme variant (config.themes key), e.g. acheron. Omit to keep the detected theme."
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "light",
+                  "dark",
+                  "system"
+                ],
+                "description": "Colour mode for swatches in auto mode. 'system' shows both. Omit to keep the detected mode."
+              }
+            },
+            "additionalProperties": false
+          }
         }
       }
     },
