@@ -14,3 +14,4 @@ design-system.json
 .github/**
 .gitignore
 .npmrc
+examples/component-preview-fixture/**
